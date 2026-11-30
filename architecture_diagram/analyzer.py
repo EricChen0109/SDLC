@@ -19,6 +19,7 @@ from typing import Dict, List, Optional, Set, Tuple
 from architecture_diagram.models import ARCHITECTURE_EXTRA_KEY, ArchitectureGraph
 from core.base import BaseAnalyzer
 from core.models import AnalysisResult, ImportInfo, ModuleInfo
+from core.module_naming import dotted_name as _dotted, find_package_root as _package_root
 from core.python_analyzer import PythonAstAnalyzer
 
 # 一個類別的唯一識別：(相對路徑, 類別名稱)
@@ -119,34 +120,6 @@ class ArchitectureAnalyzer(BaseAnalyzer):
 
 def _relative(file_path: str, root: str) -> str:
     return os.path.relpath(file_path, root).replace(os.sep, "/")
-
-
-def _dotted(relative_file_path: str) -> str:
-    """'core/models.py' -> 'core.models'；'pkg/__init__.py' -> 'pkg'"""
-    without_ext = os.path.splitext(relative_file_path.replace(os.sep, "/"))[0]
-    parts = without_ext.split("/")
-    if parts and parts[-1] == "__init__":
-        parts = parts[:-1]
-    return ".".join(parts)
-
-
-def _package_root(file_path: str) -> Optional[str]:
-    """
-    如果這個檔案位在「正規的 package」裡（所在資料夾有 __init__.py），
-    就一路往上走到「最上層那個 package 的上一層」，那裡才是 Python 真正的 import 根目錄。
-    例如 repo/src/mypkg/x.py，import 時的寫法是 `import mypkg.x`，
-    import 根目錄是 repo/src，而不是 repo。
-    不在 package 裡的檔案（沒有 __init__.py）回傳 None。
-    """
-    directory = os.path.dirname(file_path)
-    if not os.path.isfile(os.path.join(directory, "__init__.py")):
-        return None
-    while os.path.isfile(os.path.join(directory, "__init__.py")):
-        parent = os.path.dirname(directory)
-        if parent == directory:
-            break
-        directory = parent
-    return directory
 
 
 def _module_identity(file_path: str, root: str) -> Tuple[Set[str], str]:

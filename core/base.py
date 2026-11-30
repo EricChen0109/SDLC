@@ -19,7 +19,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import List,Callable, List, Optional
 from core.models import AnalysisResult
-
+from dataclasses import dataclass, field 
 
 class BaseAnalyzer(ABC):
     """
@@ -45,6 +45,14 @@ class BaseGenerator(ABC):
     def generate(self, analysis_result: AnalysisResult, output_path: str) -> str:
         raise NotImplementedError
 
+class NothingToGenerate(Exception):             
+    """generator 發現沒有可產生的內容時丟出。main.py 會把它當成「略過」，而不是「失敗」"""
+
+@dataclass                                      
+class ExtraOutput:
+    name: str          # 輸出的檔名或資料夾名，例如 "test_doc_pytest"
+    label: str         # 終端機顯示用的名稱
+    generator: BaseGenerator
 
 @dataclass
 class Feature:
@@ -61,3 +69,5 @@ class Feature:
     analyzer: BaseAnalyzer
     generator: BaseGenerator
     llm_enhancer: Optional[Callable[[AnalysisResult], AnalysisResult]] = None
+    extra_outputs: List[ExtraOutput] = field(default_factory=list) 
+    

@@ -27,6 +27,11 @@ TEST_DOC_EXTRA_KEY = "test_doc"
 # 也只有這 N 個會送給 LLM 產生測試案例。要控制 token 用量，調這個數字就好。
 FOCUS_TARGET_COUNT = 10
 
+# 自動產生的 pytest 檔案，第一行都會放這個標記。
+# 用途有兩個：重新產生時只清掉「自己產生的舊檔」，不會誤刪你自己寫的檔案；
+# 分析專案時略過這些檔案，避免把它們當成「既有測試」而讓覆蓋率判斷失真。
+GENERATED_MARKER = "# paper:auto-generated"
+
 
 @dataclass
 class CaseSpec:
@@ -64,6 +69,11 @@ class TargetInfo:
     covered_by: List[str] = field(default_factory=list)      # 有引用到它的既有測試檔
     source_code: str = ""                        # 原始碼，給 LLM 讀
     owner_init_signature: Optional[str] = None   # 所屬類別的建構子簽名，給 LLM 理解怎麼建立物件
+    owner_init_parameters: Optional[List[ParameterInfo]] = None  # 建構子的參數（不含 self）；None 代表類別沒有自訂 __init__
+    # 以下三個是產生 pytest 時用的：測試檔要知道「從哪裡 import」以及「該怎麼呼叫它」
+    module_name: Optional[str] = None            # 所屬模組的 import 名稱，例如 "core.models"；檔名不合法、無法 import 則為 None
+    import_root: str = ""                        # 把這個資料夾放進 sys.path，才能 import 上面那個模組
+    call_style: str = "function"                 # function / constructor / instance / class / property / unsupported
     test_cases: List[CaseSpec] = field(default_factory=list)  # LLM 產生的測試案例
     extra: Dict[str, Any] = field(default_factory=dict)
 
@@ -78,6 +88,8 @@ class TargetCollection:
     root_path: str = ""
     targets: List[TargetInfo] = field(default_factory=list)   # 依風險分數由高到低排序
     test_files: List[str] = field(default_factory=list)       # 專案裡偵測到的既有測試檔
+    # 專案裡所有頂層函式/類別：名稱 -> 定義它的模組們。產生測試時，用來判斷運算式裡的名稱該從哪裡 import
+    symbols: Dict[str, List[str]] = field(default_factory=dict)
     extra: Dict[str, Any] = field(default_factory=dict)       # llm_applied 等旗標也放這裡
 
     def focus_targets(self, count: Optional[int] = None) -> List[TargetInfo]:

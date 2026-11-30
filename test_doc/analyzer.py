@@ -16,12 +16,13 @@ test_doc/analyzer.py
 import ast
 import os
 import textwrap
-from typing import Dict, List, Optional, Set, Union
+from typing import Dict, List, Optional, Set, Tuple, Union
 
 from core.base import BaseAnalyzer
 from core.models import AnalysisResult, FunctionInfo, ModuleInfo, ParameterInfo
+from core.module_naming import import_location
 from core.python_analyzer import PythonAstAnalyzer
-from test_doc.models import TEST_DOC_EXTRA_KEY, TargetCollection, TargetInfo
+from test_doc.models import GENERATED_MARKER, TEST_DOC_EXTRA_KEY, TargetCollection, TargetInfo
 
 FunctionNode = Union[ast.FunctionDef, ast.AsyncFunctionDef]
 SKIPPED_PARAMETER_NAMES = ("self", "cls")
@@ -62,7 +63,12 @@ class TargetAnalyzer(BaseAnalyzer):
         if not modules:
             return data
 
-        modules = sorted(modules, key=lambda m: m.file_path)
+        # 先前自動產生的 pytest 檔案不參與分析（見 GENERATED_MARKER 的說明）
+        modules = sorted(
+            (m for m in modules if not _is_generated_file(m.file_path)), key=lambda m: m.file_path
+        )
+        if not modules:
+            return data
         root = os.path.commonpath([os.path.dirname(m.file_path) for m in modules])
         data.root_path = root
         relative = {m.file_path: _relative(m.file_path, root) for m in modules}
@@ -76,9 +82,22 @@ class TargetAnalyzer(BaseAnalyzer):
             relative[m.file_path]: _collect_referenced_names(m.file_path) for m in test_modules
         }
 
+        # 每個檔案「要用什麼名字 import、import 根目錄在哪」，以及專案裡有哪些頂層名稱。
+        # 這些是之後產生 pytest 檔案時 `from xxx import yyy` 要用的
+        locations: Dict[str, Tuple[str, Optional[str]]] = {}
+        for module in source_modules:
+            import_root, module_name = import_location(module.file_path, root)
+            importable = bool(module_name) and all(p.isidentifier() for p in module_name.split("."))
+            locations[module.file_path] = (import_root, module_name if importable else None)
+            if importable:
+                for name in [f.name for f in module.functions] + [c.name for c in module.classes]:
+                    data.symbols.setdefault(name, []).append(module_name)
+
         for module in source_modules:
             data.targets.extend(
-                self._targets_from_module(module, relative[module.file_path], referenced_names)
+                self._targets_from_module(
+                    module, relative[module.file_path], referenced_names, locations[module.file_path]
+                )
             )
         data.targets.sort(key=lambda t: (-t.risk_score, t.key))
         return data
@@ -88,6 +107,7 @@ class TargetAnalyzer(BaseAnalyzer):
         module: ModuleInfo,
         relative_path: str,
         referenced_names: Dict[str, Set[str]],
+        location: Tuple[str, Optional[str]],
     ) -> List[TargetInfo]:
         # PythonAstAnalyzer 沒有記錄函式的內部結構（分支、raise），這裡再解析一次原始碼，
         # 用「函式開頭的行號」對回 ast 節點，才能算圈複雜度、找 raise
@@ -106,18 +126,17 @@ class TargetAnalyzer(BaseAnalyzer):
         targets: List[TargetInfo] = []
         for func in module.functions:
             target = self._make_target(
-                func, None, None, relative_path, source, nodes_by_line, referenced_names
+                func, None, None, relative_path, source, nodes_by_line, referenced_names, location
             )
             if target:
                 targets.append(target)
 
         for cls in module.classes:
             init = next((m for m in cls.methods if m.name == "__init__"), None)
-            init_signature = _format_signature(init) if init else None
             for method in cls.methods:
                 target = self._make_target(
-                    method, cls.name, init_signature, relative_path, source,
-                    nodes_by_line, referenced_names,
+                    method, cls.name, init, relative_path, source,
+                    nodes_by_line, referenced_names, location,
                 )
                 if target:
                     targets.append(target)
@@ -127,11 +146,12 @@ class TargetAnalyzer(BaseAnalyzer):
         self,
         func: FunctionInfo,
         owner: Optional[str],
-        owner_init_signature: Optional[str],
+        owner_init: Optional[FunctionInfo],
         relative_path: str,
         source: str,
         nodes_by_line: Dict[int, FunctionNode],
         referenced_names: Dict[str, Set[str]],
+        location: Tuple[str, Optional[str]],
     ) -> Optional[TargetInfo]:
         # 抽象方法只有介面、沒有實作，沒辦法直接測，跳過
         if any(d.split(".")[-1] == "abstractmethod" for d in func.decorators):
@@ -158,7 +178,15 @@ class TargetAnalyzer(BaseAnalyzer):
             raises=_raised_exceptions(node) if node is not None else [],
             boundary_hints=_boundary_hints(parameters),
             source_code=_extract_source(source, node) if node is not None else "",
-            owner_init_signature=owner_init_signature,
+            owner_init_signature=_format_signature(owner_init) if owner_init else None,
+            owner_init_parameters=(
+                [p for p in owner_init.parameters if p.name not in SKIPPED_PARAMETER_NAMES]
+                if owner_init
+                else None
+            ),
+            import_root=location[0],
+            module_name=location[1],
+            call_style=_call_style(func, owner),
         )
         target.covered_by = _find_covering_tests(target, referenced_names)
         target.risk_score, target.risk_reasons = _score_risk(target)
@@ -423,3 +451,36 @@ def _score_risk(target: TargetInfo):
         score *= 0.5
         reasons.append("私有/特殊方法，通常透過公開介面間接測試，分數已打折")
     return round(score, 1), reasons
+
+
+def _call_style(func: FunctionInfo, owner: Optional[str]) -> str:
+    """
+    產生 pytest 時「該怎麼呼叫它」：
+      function     一般函式：func(...)
+      constructor  建構子：Owner(...)
+      instance     實例方法：先建立物件，再 obj.method(...)
+      class        靜態方法/類別方法：Owner.method(...)，不需要先建立物件
+      property     屬性：obj.name（不是呼叫）
+      unsupported  setter/deleter：沒辦法單獨呼叫
+    """
+    if owner is None:
+        return "function"
+    if func.name == "__init__":
+        return "constructor"
+    decorators = {d.split(".")[-1] for d in func.decorators}
+    if decorators & {"setter", "deleter"}:
+        return "unsupported"
+    if decorators & {"property", "cached_property"}:
+        return "property"
+    if decorators & {"staticmethod", "classmethod"}:
+        return "class"
+    return "instance"
+
+
+def _is_generated_file(file_path: str) -> bool:
+    """這個檔案是不是之前由 pytest 輸出功能自動產生的（第一行是 GENERATED_MARKER）"""
+    try:
+        with open(file_path, "r", encoding="utf-8") as f:
+            return f.readline().strip() == GENERATED_MARKER
+    except (OSError, UnicodeDecodeError):
+        return False

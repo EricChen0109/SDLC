@@ -19,8 +19,7 @@ import argparse
 import os
 import sys
 from typing import List
-
-from core.base import Feature
+from core.base import Feature, NothingToGenerate
 from core.llm_enhancer import enhance_with_llm
 from core.source_loader import get_source_loader
 
@@ -93,6 +92,9 @@ def run_feature(
     （那個在 main() 裡更早就攔截掉了），讓錯誤處理的責任範圍清楚分開：
     - 來源讀不到：屬於「這次執行整體就不該繼續」的錯誤
     - 單一功能跑壞：屬於「這個功能有問題，但其他功能應該還有機會跑」的錯誤
+    
+    流程：分析 →（選用）LLM 補強 → 主要輸出（docx）→ 額外輸出（例如 pytest 測試程式）。
+    分析與 LLM 只做一次，主要輸出與額外輸出共用同一份結果。
     """
     print(f"[執行中] {feature.display_name} ...")
     try:
@@ -107,14 +109,28 @@ def run_feature(
             
         output_path = os.path.join(output_dir, f"{feature.key}.docx")
         actual_path = feature.generator.generate(analysis_result, output_path)
-
         print(f"[完成] {feature.display_name} → {actual_path}")
-        return True
     except Exception as e:
         if debug:
             raise
         print(f"[錯誤] 「{feature.display_name}」執行失敗：{e}")
         return False
+    # 額外輸出。主要輸出已經成功產生，所以額外輸出失敗，不會影響前面已經產生的結果
+    success = True
+    for extra in feature.extra_outputs:
+        try:
+            extra_path = extra.generator.generate(
+                analysis_result, os.path.join(output_dir, extra.name)
+            )
+            print(f"[完成] {extra.label} → {extra_path}")
+        except NothingToGenerate as e:
+            print(f"[略過] {extra.label}：{e}")
+        except Exception as e:
+            if debug:
+                raise
+            print(f"[錯誤] {extra.label} 產生失敗：{e}")
+            success = False
+    return success
 
 def main() -> None:
     args = parse_args()
